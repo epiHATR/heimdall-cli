@@ -1,0 +1,17 @@
+# Build output
+/target/
+
+# Settings with API keys: a folder's .heimdall/config.json, a config file given as $HEIMDALL_CONFIG,
+# environment files
+.heimdall/
+config.json
+*.config.json
+.env
+.env.*
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

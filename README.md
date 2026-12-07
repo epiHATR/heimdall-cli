@@ -1,0 +1,214 @@
+# heimdall-cli
+
+Command-line tools for Heimdall contributors. Upload the geostationary images your ground station receives (GOES, Himawari, GEO-KOMPSAT-2A, Meteosat…) and follow how they're processed.
+
+## Install
+
+`heimdall` is a single program with nothing else to install: no Python or other runtime.
+
+### From a release (no Rust needed)
+
+Each [release](../../releases) has a ready-made program for Linux (x86-64, and ARM for Raspberry Pi: `aarch64` for a 64-bit OS, `armv7` for 32-bit), macOS (Apple silicon and Intel) and Windows, with a `SHA256SUMS` file. The release notes list which file is for which machine. For example, on a Raspberry Pi with a 64-bit OS:
+
+```sh
+V=0.2.0
+gh release download v$V -R epiHATR/heimdall-cli -p "heimdall-$V-aarch64-unknown-linux-musl.tar.gz" -p SHA256SUMS
+shasum -a 256 -c SHA256SUMS --ignore-missing
+tar -xzf heimdall-$V-aarch64-unknown-linux-musl.tar.gz
+sudo install heimdall-$V-aarch64-unknown-linux-musl/heimdall /usr/local/bin/
+```
+
+While the repository is private, downloads need the GitHub CLI (`gh auth login` once) or a browser signed in to GitHub. The Linux programs are static, so they run on any distribution.
+
+### From source
+
+Build it from this folder with Rust 1.85 or newer ([rustup.rs](https://rustup.rs)):
+
+```sh
+cargo install --path .              # puts `heimdall` in ~/.cargo/bin
+```
+
+Or build it once and copy the program wherever you like, for example to a station without Rust:
+
+```sh
+cargo build --release               # → target/release/heimdall (heimdall.exe on Windows)
+```
+
+For a Raspberry Pi or another machine, build on that machine, or cross-compile with `cargo build --release --target aarch64-unknown-linux-gnu`.
+
+## Set up once
+
+1. On the Heimdall website, register, confirm your email, and create an API key on your account page.
+2. Save the key (and the server, if it isn't `http://localhost:8000`):
+
+   ```sh
+   heimdall configure --api-key hmd_xxxxxxxx_xxxxxxxxxxxx --api-url https://heimdall.example.org
+   heimdall whoami      # checks the key works
+   ```
+
+   The key is stored in `~/.heimdall/config.json`, readable only by you. You can also pass `--api-key` on each command, or set `HEIMDALL_API_KEY` (and `HEIMDALL_API_URL`).
+
+3. Optionally, preset details that are the same for every upload from your station:
+
+   ```sh
+   heimdall configure --default station_lat=21.0 --default station_lon=105.8 \
+                      --default sdr="RTL-SDR v4" --default antenna="1.2 m dish" --default decoder="SatDump 1.2.2"
+   ```
+
+   Your station's location is stored rounded to 0.1°.
+
+### Where settings are read from
+
+A flag wins over an environment variable, which wins over the config file. The config file is the first of these that exists; it's used as a whole, not merged with the others:
+
+1. the file named by `$HEIMDALL_CONFIG`;
+2. `.heimdall/config.json` in the folder you run `heimdall` from;
+3. `~/.heimdall/config.json`.
+
+So a folder can have its own settings, for example a second station or another server. `heimdall configure --local …` creates the folder's file, starting from the settings in use, so it has your key too. After that, `heimdall configure` in that folder changes the folder's file.
+
+Version 0.1 kept its settings in `~/.config/heimdall/config.json`. That file is still read until `~/.heimdall/config.json` exists, and the next `heimdall configure` saves to the new place.
+
+## Upload
+
+See which satellites accept uploads:
+
+```sh
+heimdall satellites
+```
+
+Upload one capture: its channel images, the satellite's NORAD number, and when the scan started (UTC):
+
+```sh
+heimdall upload --sat-norad 43823 --captured-at 2026-12-05T03:00Z IR105.png VI006.png --wait
+```
+
+Send **raw channels** when you can, because the server then renders the display modes itself (`color`, and `lrit-fd` from the IR band). The band is read from the file name: `IR105`, `VI006`, `WV063` (GK-2A), `C13` (GOES), `B13` (Himawari), `IR108`, `VIS006` (Meteosat), and so on. If the name doesn't say, write it after a colon:
+
+```sh
+heimdall upload --sat 43823 --captured-at 2026-12-05T03:00Z ch4.png:IR105 ch1.png:VI006
+heimdall upload --sat 43823 --captured-at 2026-12-05T03:00Z ch4.png:10.5      # central wavelength in µm
+```
+
+### From a SatDump folder (best)
+
+SatDump writes one folder per scan, for example `IMAGES/GK-2A/2026-12-06_14-40-06/`. It holds `product.cbor` (the scan's description), the raw channel PNGs and its renderings. Point the CLI at that folder:
+
+```sh
+heimdall upload --satdump "live_output/2026-12-06_14-33_gk2a_lrit_1.69214 GHz/IMAGES/GK-2A/2026-12-06_14-40-06" --wait
+```
+
+From `product.cbor` it takes:
+
+- the satellite and the scan time;
+- each channel's table from pixel value to brightness temperature (or reflectance), so the server works in kelvin instead of guessing from the image's contrast;
+- the exact projection, so the disk is placed without fitting it.
+
+It sends the raw channels and the `*_map.png` rendering as the `overlay` mode. The downlink and frequency come from the live-output folder name. The other renderings stay at home, because the server makes those modes itself from the channels. Any flag still overrides what the folder says, for example `--sat-norad` for a satellite the CLI doesn't recognise. Check with `--dry-run` first.
+
+### Finished images
+
+Only have finished images? Send them as composites, one per mode, each as `FILE:MODE`. The modes are the products stations publish: `color` (true colour), `overlay` (IR with coastlines drawn in) and `lrit-fd` (the plain IR full disk). Images of one scan may differ in size; each is fitted on its own:
+
+```sh
+heimdall upload --sat 43823 --captured-at 2026-12-05T03:00Z \
+  --composite color.webp:color --composite overlay.webp:overlay --composite lrit-fd.webp:lrit-fd
+heimdall upload --sat 43823 --captured-at 2026-12-05T03:00Z --composite fc.png --mode color   # just one
+```
+
+Add reception details if you like; they're shown with your image:
+
+```sh
+heimdall upload --sat 43823 --captured-at 2026-12-05T03:00Z IR105.png \
+  --downlink LRIT --frequency 1692.14M --symbol-rate 293883 --modulation BPSK --snr-db 7.4
+```
+
+`heimdall upload --help` lists every option. Useful ones:
+
+| Option | What it does |
+|---|---|
+| `--wait` | Wait until processing finishes and print the outcome |
+| `--dry-run` | Show the metadata and files that would be sent, without sending |
+| `--scan-end TIME` | When the scan ended |
+| `--image-type regional` | For a partial disk (also give `--sub-lon`, `--disk-center` and `--disk-radius`) |
+| `--license` | `CC-BY-4.0` (default), `CC-BY-SA-4.0` or `CC0-1.0` |
+| `--satdump DIR` | Read a SatDump scan folder (with `product.cbor`): channels with calibration and geometry, plus `*_map.png` as the overlay. Flags override it |
+| `--metadata FILE.json` | Start from a full metadata document, for fields without a flag (such as calibration). Its files are read from the same folder |
+
+Times can be written `2026-12-05T03:00:00Z`, `2026-12-05 03:00` (taken as UTC), `20261205T0300` or `2026-12-05_03-00-00`.
+
+## Follow your uploads
+
+```sh
+heimdall status <id> --wait     # one upload
+heimdall list                   # your recent uploads
+heimdall list --status rejected
+```
+
+An upload is **queued**, then **processing**, then:
+
+- **published**: it's on the globe;
+- **held for review**: it looked unusual, so an admin will check it;
+- **rejected** or **failed**: the note says why.
+
+## Scripting
+
+Add `--json` to any command for machine-readable output. `heimdall upload` exits with:
+
+| Code | Meaning |
+|---|---|
+| 0 | Accepted (with `--wait`: published) |
+| 1 | Error, rejected or failed |
+| 2 | Bad options |
+| 3 | Held for review |
+
+With `--json`, a failure is also printed on stdout as JSON, so a script can tell a bad key or the upload limit
+(stop) from a server hiccup (retry) or a capture the server refused (fix it):
+
+```json
+{"error": "upload limit of 60/hour reached", "kind": "http", "http_status": 429, "retry_after": 1200}
+```
+
+`kind` is `http` (the server answered `http_status`), `network` (couldn't reach it) or `usage` (bad options or files).
+
+For example, after each SatDump scan:
+
+```sh
+heimdall upload --satdump "$SCAN_DIR" --wait --json
+```
+
+## Limits
+
+- Up to 24 files per capture and 256 MB per file.
+- The free tier allows 60 uploads an hour and 2 GB a day. When you reach a limit, the CLI says when to try again.
+
+## Development
+
+```sh
+cargo test                   # unit tests, and the program against a fake Heimdall server
+cargo clippy --all-targets
+cargo run -- --help
+```
+
+The code is in `src/`: `cli.rs` (flags), `commands.rs` (what each command prints, exit codes), `metadata.rs` (the upload document), `satdump.rs` (`product.cbor`), `api.rs` (HTTP, with uploads streamed from disk) and `config.rs`.
+
+## Making a release
+
+`.github/workflows/release.yml` runs when a version tag is pushed. The tag must match `version` in `Cargo.toml`:
+
+```sh
+# set version = "0.3.0" in Cargo.toml, then:
+cargo check                 # updates Cargo.lock to match
+git commit -am "Release 0.3.0"
+git tag v0.3.0              # or a pre-release: v0.3.0-rc.1
+git push origin main v0.3.0
+```
+
+The workflow then:
+
+1. checks that the tag matches `Cargo.toml`;
+2. runs `cargo fmt --check`, clippy and the tests; nothing is published if one fails;
+3. builds the program for each platform. Linux builds are static (musl) and cross-compiled with [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild). The builds the runner can run are checked to report the release version;
+4. attaches the archives and `SHA256SUMS` to the GitHub release for the tag. Notes on which file to download are added. A pre-release is marked as such and isn't made "latest".
+
+To rebuild an existing tag (for example after a failed run), use **Actions → Release → Run workflow** and enter the tag. The workflow needs no secrets: it uses the repository's `GITHUB_TOKEN`.

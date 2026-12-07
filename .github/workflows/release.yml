@@ -1,0 +1,216 @@
+# Release: on a version tag (v0.3.0, or a pre-release such as v0.3.0-rc.1), test, then build `heimdall` for
+# each platform and attach the archives and their checksums to the GitHub release for the tag.
+#
+#   Linux (static, no dependencies)   x86_64, aarch64 (64-bit Raspberry Pi OS), armv7 (32-bit Raspberry Pi OS)
+#   macOS                             Apple silicon, Intel
+#   Windows                           x86_64
+#
+# The tag must match the version in Cargo.toml (bump it, run `cargo check` so Cargo.lock follows, commit,
+# then tag). Re-run for an existing tag from the Actions tab (workflow_dispatch).
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and release, e.g. v0.2.0"
+        required: true
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - id: v
+        name: Check the tag matches Cargo.toml
+        run: |
+          version="${TAG#v}"
+          if ! echo "$version" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$'; then
+            echo "::error::not a release tag: $TAG (expected v1.2.3 or v1.2.3-rc.1)"; exit 1
+          fi
+          crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ "$version" != "$crate" ]; then
+            echo "::error::tag $TAG doesn't match Cargo.toml's version $crate: set version = \"$version\" in Cargo.toml, run cargo check, commit, and tag again"
+            exit 1
+          fi
+          case "$version" in *-*) pre=true ;; *) pre=false ;; esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
+          echo "Releasing heimdall-cli $version (pre-release: $pre)" >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    name: Test
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: [version, test]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # Linux: static musl binaries, cross-compiled with zig as the linker.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, zig: true, runs: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, zig: true }
+          - { target: armv7-unknown-linux-musleabihf, os: ubuntu-latest, zig: true }
+          - { target: aarch64-apple-darwin, os: macos-latest, runs: true }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, runs: true }
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - if: matrix.zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - if: matrix.zig
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.24.1
+
+      - name: Build
+        shell: bash
+        run: |
+          if [ "${{ matrix.zig }}" = "true" ]; then
+            cargo zigbuild --release --locked --target "$TARGET"
+          else
+            cargo build --release --locked --target "$TARGET"
+          fi
+
+      - name: Check it reports the release version
+        shell: bash
+        run: |
+          bin="target/$TARGET/release/heimdall"
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          if [ "${{ matrix.runs }}" = "true" ]; then
+            "$bin" --version | tee /dev/stderr | grep -qxF "heimdall-cli $VERSION"
+          else
+            file "$bin"   # built for another CPU than this runner's
+          fi
+
+      - name: Package
+        shell: bash
+        run: |
+          name="heimdall-$VERSION-$TARGET"
+          mkdir -p "dist/$name"
+          cp README.md "dist/$name/"
+          if [ -f "target/$TARGET/release/heimdall.exe" ]; then
+            cp "target/$TARGET/release/heimdall.exe" "dist/$name/"
+            (cd dist && 7z a -tzip -bso0 "$name.zip" "$name")
+          else
+            cp "target/$TARGET/release/heimdall" "dist/$name/"
+            tar -czf "dist/$name.tar.gz" -C dist "$name"
+          fi
+          rm -r "dist/$name"
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: GitHub release
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: build-*
+          merge-multiple: true
+          path: dist
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Write the release notes
+        run: |
+          cat > notes.md <<EOF
+          ## heimdall-cli ${VERSION}
+
+          One program, nothing else to install. Download the archive for your machine, unpack it and put
+          \`heimdall\` (\`heimdall.exe\` on Windows) somewhere on your PATH.
+
+          | Machine | File |
+          |---|---|
+          | Linux, x86-64 PC or server | \`heimdall-${VERSION}-x86_64-unknown-linux-musl.tar.gz\` |
+          | Raspberry Pi with 64-bit OS, other ARM64 Linux | \`heimdall-${VERSION}-aarch64-unknown-linux-musl.tar.gz\` |
+          | Raspberry Pi with 32-bit OS | \`heimdall-${VERSION}-armv7-unknown-linux-musleabihf.tar.gz\` |
+          | Mac with Apple silicon (M1 and later) | \`heimdall-${VERSION}-aarch64-apple-darwin.tar.gz\` |
+          | Mac with Intel | \`heimdall-${VERSION}-x86_64-apple-darwin.tar.gz\` |
+          | Windows | \`heimdall-${VERSION}-x86_64-pc-windows-msvc.zip\` |
+
+          \`\`\`sh
+          gh release download ${TAG} -R ${GITHUB_REPOSITORY} -p 'heimdall-${VERSION}-aarch64-unknown-linux-musl.tar.gz' -p SHA256SUMS
+          shasum -a 256 -c SHA256SUMS --ignore-missing
+          tar -xzf heimdall-${VERSION}-aarch64-unknown-linux-musl.tar.gz
+          sudo install heimdall-${VERSION}-aarch64-unknown-linux-musl/heimdall /usr/local/bin/
+          heimdall --version
+          \`\`\`
+
+          macOS may refuse to open a downloaded program the first time; allow it with
+          \`xattr -d com.apple.quarantine heimdall\`. Then: \`heimdall configure --api-key …\` (see the README).
+          EOF
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: heimdall-cli ${{ env.VERSION }}
+          prerelease: ${{ needs.version.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.version.outputs.prerelease == 'true' && 'false' || 'true' }}
+          body_path: notes.md
+          append_body: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS

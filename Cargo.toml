@@ -1,0 +1,29 @@
+[package]
+name = "heimdall-cli"
+version = "0.2.0"
+description = "Command-line tools for Heimdall contributors: upload geostationary captures from your ground station"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+readme = "README.md"
+
+[[bin]]
+name = "heimdall"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std", "alloc"] }
+ciborium = "0.2"
+clap = { version = "4.5", features = ["derive", "wrap_help"] }
+regex-lite = "0.1"
+serde_json = { version = "1", features = ["preserve_order"] }
+ureq = "3"                                  # rustls (aws-lc-rs) with Mozilla's root certificates built in
+
+[dev-dependencies]
+tempfile = "3"
+tiny_http = "0.12"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
