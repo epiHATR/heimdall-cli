@@ -328,7 +328,7 @@ pub fn load(target: &Path) -> Result<(Map<String, Value>, Files)> {
         let Some(file) = text(get(image, "file")) else {
             continue;
         };
-        let local = folder.join(&file);
+        let local = tidy(&folder.join(&file));
         if !local.exists() {
             return Err(Error::usage(format!(
                 "{PRODUCT} lists {file}, which isn't in {}",
@@ -389,6 +389,116 @@ pub fn load(target: &Path) -> Result<(Map<String, Value>, Files)> {
         meta.insert("reception".into(), Value::Object(reception));
     }
     Ok((meta, files))
+}
+
+/// How many levels of subfolders `find_scans` searches. SatDump's live output is laid out as
+/// `live_output/<pass>/IMAGES/<satellite>/<scan>/`: 4 levels, plus one for the folder above it.
+pub const SEARCH_DEPTH: usize = 5;
+
+const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "tif", "tiff"];
+
+/// The SatDump scans at or below `root`, newest first, and how many duplicate copies were left out.
+///
+/// A folder holding `product.cbor` is a scan, and isn't searched further. Otherwise its subfolders are,
+/// up to [`SEARCH_DEPTH`] levels down, skipping hidden folders and symbolic links. When overlapping passes
+/// recorded the same scan (same satellite and time), only the fullest copy (most image bytes) is kept.
+pub fn find_scans(root: &Path) -> Result<(Vec<PathBuf>, usize)> {
+    if root.is_file() {
+        return Ok((vec![root.to_path_buf()], 0)); // product.cbor itself
+    }
+    if !root.is_dir() {
+        return Err(Error::usage(format!("no such folder: {}", root.display())));
+    }
+    let mut found: Vec<PathBuf> = vec![];
+    let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), 0)]);
+    while let Some((dir, depth)) = queue.pop_front() {
+        if dir.join(PRODUCT).is_file() {
+            found.push(tidy(&dir));
+            continue;
+        }
+        if depth == SEARCH_DEPTH {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subfolders: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) // not following symbolic links
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .map(|e| e.path())
+            .collect();
+        subfolders.sort();
+        queue.extend(subfolders.into_iter().map(|d| (d, depth + 1)));
+    }
+
+    struct Found {
+        folder: PathBuf,
+        source: Option<String>,
+        captured: Option<f64>,
+        bytes: u64,
+    }
+    let mut scans: Vec<Found> = found
+        .into_iter()
+        .map(|folder| {
+            // An unreadable product still counts: its upload then says what's wrong with it.
+            let product = load_cbor(&folder.join(PRODUCT)).ok();
+            let field = |key| product.as_ref().and_then(|p| get(p, key));
+            Found {
+                source: text(field("product_source")).map(|s| s.to_uppercase()),
+                captured: field("product_timestamp")
+                    .and_then(number)
+                    .filter(|t| *t > 0.0),
+                bytes: image_bytes(&folder),
+                folder,
+            }
+        })
+        .collect();
+
+    // Of several copies of one scan, the fullest; then newest first.
+    let mut duplicates = 0;
+    let mut kept: Vec<Found> = vec![];
+    for scan in scans.drain(..) {
+        let same = |k: &Found| {
+            k.source.is_some()
+                && k.source == scan.source
+                && k.captured.is_some()
+                && k.captured == scan.captured
+        };
+        match kept.iter_mut().find(|k| same(k)) {
+            Some(copy) => {
+                duplicates += 1;
+                if scan.bytes > copy.bytes {
+                    *copy = scan;
+                }
+            }
+            None => kept.push(scan),
+        }
+    }
+    kept.sort_by(|a, b| {
+        let t = |s: &Found| s.captured.unwrap_or(f64::NEG_INFINITY);
+        t(b).total_cmp(&t(a)).then_with(|| b.folder.cmp(&a.folder))
+    });
+    Ok((kept.into_iter().map(|s| s.folder).collect(), duplicates))
+}
+
+/// The bytes of the images in a folder (not its subfolders).
+fn image_bytes(folder: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return 0;
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let path = e.path();
+            let ext = path
+                .extension()
+                .map(|x| x.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            IMAGE_EXTENSIONS.contains(&ext.as_str())
+        })
+        .filter_map(|e| e.metadata().ok().filter(|m| m.is_file()).map(|m| m.len()))
+        .sum()
 }
 
 #[cfg(test)]
@@ -599,5 +709,76 @@ pub mod tests {
         );
         fs::remove_file(folder.join("GK2A_IR105_20261206T144006Z.png")).unwrap();
         assert!(matches!(build_from(&folder, &[]), Err(Error::Usage(m)) if m.contains("isn't in")));
+    }
+
+    /// A minimal scan folder: `product.cbor` naming the satellite and time, and one image of `bytes`.
+    fn small_scan(folder: &Path, source: &str, timestamp: i64, bytes: usize) {
+        fs::create_dir_all(folder).unwrap();
+        let product = Cbor::Map(vec![
+            (text("product_source"), text(source)),
+            (text("product_timestamp"), Cbor::Integer(timestamp.into())),
+            (
+                text("images"),
+                Cbor::Array(vec![Cbor::Map(vec![
+                    (text("file"), text("IR105.png")),
+                    (text("name"), text("IR105")),
+                ])]),
+            ),
+        ]);
+        let mut out = vec![];
+        ciborium::into_writer(&product, &mut out).unwrap();
+        fs::write(folder.join(PRODUCT), out).unwrap();
+        fs::write(folder.join("IR105.png"), vec![0u8; bytes]).unwrap();
+    }
+
+    #[test]
+    fn finds_scans_below_newest_first_keeping_the_fullest_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let live = root.path().join("live_output");
+        let pass1 = live.join("2026-12-06_14-33_gk2a_lrit_1.69214 GHz/IMAGES/GK-2A");
+        let pass2 = live.join("2026-12-06_14-50_gk2a_lrit_1.69214 GHz/IMAGES/GK-2A");
+        small_scan(&pass1.join("2026-12-06_14-40-06"), "GK-2A", 1796568006, 100);
+        small_scan(&pass1.join("2026-12-06_14-50-06"), "GK-2A", 1796568606, 100); // partial copy
+        small_scan(&pass2.join("2026-12-06_14-50-06"), "GK-2A", 1796568606, 500); // the full one
+        small_scan(&pass2.join("2026-12-06_15-00-06"), "GK-2A", 1796569206, 100);
+        small_scan(
+            &live.join(".trash/2026-12-06_15-10-06"),
+            "GK-2A",
+            1796569806,
+            100,
+        ); // hidden: skipped
+
+        let (scans, duplicates) = find_scans(root.path()).unwrap();
+        assert_eq!(duplicates, 1);
+        assert_eq!(
+            scans,
+            [
+                pass2.join("2026-12-06_15-00-06"),
+                pass2.join("2026-12-06_14-50-06"),
+                pass1.join("2026-12-06_14-40-06")
+            ]
+        );
+        // A scan folder is a scan, whatever is below it; a product.cbor file is too.
+        let one = pass1.join("2026-12-06_14-40-06");
+        assert_eq!(find_scans(&one).unwrap().0, std::slice::from_ref(&one));
+        assert_eq!(
+            find_scans(&one.join(PRODUCT)).unwrap().0,
+            [one.join(PRODUCT)]
+        );
+    }
+
+    #[test]
+    fn searches_only_so_deep() {
+        let root = tempfile::tempdir().unwrap();
+        let mut deep = root.path().to_path_buf();
+        for level in 0..SEARCH_DEPTH {
+            deep = deep.join(format!("level{level}"));
+        }
+        small_scan(&deep, "GK-2A", 1796568006, 10); // exactly SEARCH_DEPTH levels down: found
+        small_scan(&deep.join("a/b"), "GK-2A", 1796569006, 10);
+        assert_eq!(find_scans(root.path()).unwrap().0, [deep.clone()]);
+        assert!(find_scans(&root.path().join("missing")).is_err());
+        let empty = tempfile::tempdir().unwrap();
+        assert!(find_scans(empty.path()).unwrap().0.is_empty());
     }
 }

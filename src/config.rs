@@ -92,6 +92,46 @@ pub fn save_path() -> PathBuf {
     }
 }
 
+/// Every config file heimdall may read, in order of precedence, each once: what `logout --all` removes.
+pub fn all_paths() -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let candidates = env_var("HEIMDALL_CONFIG")
+        .map(|p| expand_user(&p))
+        .into_iter()
+        .chain([local_path(), home_path(), legacy_path()]);
+    for path in candidates {
+        let same = |p: &PathBuf| std::path::absolute(p).ok() == std::path::absolute(&path).ok();
+        if !paths.iter().any(same) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+/// Delete a config file, and its `.heimdall` (or old `heimdall`) folder if that's left empty.
+/// False when there was no file.
+pub fn remove(path: &Path) -> Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(Error::fatal(format!(
+                "heimdall: can't remove {}: {e}",
+                path.display()
+            )));
+        }
+    }
+    if let Some(dir) = path.parent().filter(|d| {
+        matches!(
+            d.file_name().and_then(|n| n.to_str()),
+            Some(DIR | "heimdall")
+        )
+    }) {
+        let _ = fs::remove_dir(dir); // only succeeds when empty
+    }
+    Ok(true)
+}
+
 pub fn load() -> Result<Config> {
     let path = config_path();
     let unreadable = |e: &dyn std::fmt::Display| {

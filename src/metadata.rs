@@ -315,7 +315,7 @@ pub fn build(opts: &UploadArgs) -> Result<Upload> {
         if opts.metadata.is_some() {
             return Err(Error::usage("give --satdump or --metadata, not both"));
         }
-        (meta, files) = satdump::load(Path::new(dir))?;
+        (meta, files) = satdump::load(dir)?;
     } else if let Some(base) = &opts.metadata {
         let base = Path::new(base);
         let unreadable =

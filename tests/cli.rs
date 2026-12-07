@@ -719,3 +719,309 @@ fn folder_satellite_beats_the_saved_default() {
     assert_eq!(plan["satellite_source"], "SatDump product.cbor (GK-2A)");
     assert_eq!(plan["files"][0]["path"], "scan/IR105.png");
 }
+
+// ------------------------------------------------------------------------------------------- SatDump folders
+
+/// A scan folder as SatDump writes it: `product.cbor` (satellite, time, one channel) and the image.
+fn satdump_scan(folder: &Path, timestamp: i64, image: &[u8]) {
+    use ciborium::Value as Cbor;
+    fs::create_dir_all(folder).unwrap();
+    let text = |s: &str| Cbor::Text(s.into());
+    let product = Cbor::Map(vec![
+        (text("product_source"), text("GK-2A")),
+        (text("product_timestamp"), Cbor::Integer(timestamp.into())),
+        (
+            text("images"),
+            Cbor::Array(vec![Cbor::Map(vec![
+                (text("file"), text("IR105.png")),
+                (text("name"), text("IR105")),
+            ])]),
+        ),
+    ]);
+    let mut bytes = vec![];
+    ciborium::into_writer(&product, &mut bytes).unwrap();
+    fs::write(folder.join("product.cbor"), bytes).unwrap();
+    fs::write(folder.join("IR105.png"), image).unwrap();
+}
+
+/// A live-output folder with two passes: three scans, one of them recorded by both (fuller in pass 2).
+fn live_output(root: &Path) -> PathBuf {
+    let live = root.join("live_output");
+    let pass1 = live.join("2026-12-06_14-33_gk2a_lrit_1.69214 GHz/IMAGES/GK-2A");
+    let pass2 = live.join("2026-12-06_14-48_gk2a_lrit_1.69214 GHz/IMAGES/GK-2A");
+    satdump_scan(
+        &pass1.join("2026-12-06_14-40-06"),
+        1796568006,
+        b"\x89PNG one",
+    );
+    satdump_scan(&pass1.join("2026-12-06_14-50-06"), 1796568606, b"\x89PNG");
+    satdump_scan(
+        &pass2.join("2026-12-06_14-50-06"),
+        1796568606,
+        b"\x89PNG two, fuller",
+    );
+    satdump_scan(
+        &pass2.join("2026-12-06_15-00-06"),
+        1796569206,
+        b"\x89PNG three",
+    );
+    live
+}
+
+fn in_folder(st: &Station, srv: &FakeServer, cwd: &Path, argv: &[&str]) -> Run {
+    let mut cmd = st.command(Some(srv), argv);
+    cmd.current_dir(cwd);
+    Station::run_cmd(cmd)
+}
+
+#[test]
+fn upload_defaults_to_the_scan_in_the_current_folder() {
+    let (srv, st) = (FakeServer::start(202, None), Station::new());
+    let scan = st.path().join("scan");
+    satdump_scan(&scan, 1796568006, b"\x89PNG ir");
+    let r = in_folder(&st, &srv, &scan, &["upload", "--dry-run", "--json"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let plan: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(plan["metadata"]["satellite"], json!({"norad_id": 43823}));
+    assert_eq!(plan["metadata"]["captured_at"], "2026-12-06T14:40:06Z");
+    assert_eq!(plan["files"][0]["path"], "IR105.png");
+
+    // And it uploads it, no flags needed.
+    let r = in_folder(&st, &srv, &scan, &["upload", "--apikey", KEY]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let req = srv
+        .requests()
+        .into_iter()
+        .find(|r| r.method == "POST")
+        .unwrap();
+    assert_eq!(multipart(&req)["files"][0].1, b"\x89PNG ir");
+}
+
+#[test]
+fn a_single_scan_found_below_uploads_as_before() {
+    let (srv, st) = (FakeServer::start(202, None), Station::new());
+    let deep = st.path().join("live/pass/IMAGES/GK-2A/2026-12-06_14-40-06");
+    satdump_scan(&deep, 1796568006, b"\x89PNG ir");
+    let r = st.run(
+        &srv,
+        &["upload", "--satdump", "live", "--dry-run", "--json"],
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let plan: Value = serde_json::from_str(&r.stdout).unwrap(); // one object, not a list
+    assert_eq!(
+        plan["files"][0]["path"],
+        "live/pass/IMAGES/GK-2A/2026-12-06_14-40-06/IR105.png"
+    );
+    assert_eq!(plan["satellite_source"], "SatDump product.cbor (GK-2A)");
+}
+
+#[test]
+fn several_scans_are_each_uploaded_newest_first() {
+    let (srv, st) = (FakeServer::start(202, None), Station::new());
+    let live = live_output(st.path());
+
+    let r = in_folder(&st, &srv, &live, &["upload", "--dry-run", "--json"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let plans: Value = serde_json::from_str(&r.stdout).unwrap();
+    let folders: Vec<&str> = plans
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["folder"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        folders,
+        [
+            "2026-12-06_14-48_gk2a_lrit_1.69214 GHz/IMAGES/GK-2A/2026-12-06_15-00-06",
+            "2026-12-06_14-48_gk2a_lrit_1.69214 GHz/IMAGES/GK-2A/2026-12-06_14-50-06", // the fuller copy
+            "2026-12-06_14-33_gk2a_lrit_1.69214 GHz/IMAGES/GK-2A/2026-12-06_14-40-06",
+        ]
+    );
+    assert_eq!(plans[0]["exit_code"], 0);
+    assert_eq!(
+        plans[0]["result"]["metadata"]["captured_at"],
+        "2026-12-06T15:00:06Z"
+    );
+
+    let r = st.run(
+        &srv,
+        &["upload", "--satdump", "live_output", "--apikey", KEY],
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stdout
+            .contains("Found 3 SatDump scans in live_output (1 duplicate copy of a scan left out)"),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        r.stdout.contains("[1/3] live_output/2026-12-06_14-48"),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        r.stdout
+            .contains("Done: 3 accepted, 0 held for review, 0 failed, of 3."),
+        "{}",
+        r.stdout
+    );
+    let sent: Vec<Vec<u8>> = srv
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST")
+        .map(|r| multipart(&r)["files"][0].1.clone())
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            b"\x89PNG three".to_vec(),
+            b"\x89PNG two, fuller".to_vec(),
+            b"\x89PNG one".to_vec()
+        ]
+    );
+}
+
+#[test]
+fn a_refused_key_stops_the_batch() {
+    let (srv, st) = (FakeServer::start(202, None), Station::new());
+    live_output(st.path());
+    let r = st.run(
+        &srv,
+        &[
+            "upload",
+            "--satdump",
+            "live_output",
+            "--apikey",
+            "hmd_wrong123_x",
+            "--json",
+        ],
+    );
+    assert_eq!(r.code, 1);
+    assert_eq!(
+        srv.requests().iter().filter(|r| r.method == "POST").count(),
+        1
+    );
+    let results: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(results.as_array().unwrap().len(), 1);
+    assert_eq!(results[0]["error"]["http_status"], 401);
+}
+
+#[test]
+fn one_capture_flags_dont_go_with_several_scans() {
+    let (srv, st) = (FakeServer::start(202, None), Station::new());
+    live_output(st.path());
+    let r = st.run(
+        &srv,
+        &[
+            "upload",
+            "--satdump",
+            "live_output",
+            "--captured-at",
+            "2026-12-05T03:00Z",
+        ],
+    );
+    assert_eq!(r.code, 2);
+    assert!(
+        r.stderr
+            .contains("--captured-at describe one capture, but live_output holds 3 SatDump scans"),
+        "{}",
+        r.stderr
+    );
+}
+
+#[test]
+fn nothing_to_upload_here() {
+    let (srv, st) = (FakeServer::start(202, None), Station::new());
+    let empty = st.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    let r = in_folder(&st, &srv, &empty, &["upload", "--apikey", KEY]);
+    assert_eq!(r.code, 2);
+    assert!(
+        r.stderr
+            .contains("nothing to upload: no SatDump scan (product.cbor) in this folder"),
+        "{}",
+        r.stderr
+    );
+    let r = st.run(&srv, &["upload", "--satdump", "empty"]);
+    assert_eq!(r.code, 2);
+    assert!(
+        r.stderr
+            .contains("no product.cbor in empty or 5 levels below it"),
+        "{}",
+        r.stderr
+    );
+}
+
+#[test]
+fn logout_removes_the_settings_in_use() {
+    let (srv, st) = (FakeServer::start(202, None), Station::new());
+    let home = st.path().join("home");
+    write_config(home.join(".heimdall/config.json"), KEY, "home sdr");
+    write_config(st.path().join(".heimdall/config.json"), KEY, "local sdr");
+
+    // The folder's file goes first, and its emptied .heimdall folder with it; the home file takes over.
+    let r = without_env(&st, &srv, &["logout"], st.path());
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(!st.path().join(".heimdall").exists());
+    assert!(home.join(".heimdall/config.json").is_file());
+    assert!(r.stdout.contains("Settings now come from"), "{}", r.stdout);
+
+    let r = without_env(&st, &srv, &["logout", "--json"], st.path());
+    let data: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(data["removed"].as_array().unwrap().len(), 1);
+    assert!(data["config_in_use"].is_null());
+    assert!(!home.join(".heimdall").exists());
+
+    // Logged out: commands that need a key say so, and the key logs in again.
+    let r = without_env(&st, &srv, &["whoami"], st.path());
+    assert_eq!(r.code, 2);
+    assert!(r.stderr.contains("no API key"));
+    let r = without_env(&st, &srv, &["logout"], st.path());
+    assert_eq!(r.code, 0);
+    assert!(r.stdout.contains("Not logged in"));
+    assert_eq!(
+        without_env(&st, &srv, &["configure", "--api-key", KEY], st.path()).code,
+        0
+    );
+    assert!(home.join(".heimdall/config.json").is_file());
+    assert!(srv.requests().is_empty(), "logout never calls the server");
+}
+
+#[test]
+fn logout_all_removes_every_config_file_even_a_broken_one() {
+    let (srv, st) = (FakeServer::start(202, None), Station::new());
+    let home = st.path().join("home");
+    write_config(home.join(".heimdall/config.json"), KEY, "home");
+    write_config(home.join(".config/heimdall/config.json"), KEY, "old");
+    fs::create_dir_all(st.path().join(".heimdall")).unwrap();
+    fs::write(st.path().join(".heimdall/config.json"), "{ not json").unwrap();
+    fs::write(st.path().join(".heimdall/notes.txt"), "mine").unwrap();
+
+    let r = without_env(&st, &srv, &["logout", "--all", "--json"], st.path());
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let data: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(data["removed"].as_array().unwrap().len(), 3);
+    assert!(!home.join(".heimdall").exists());
+    assert!(!home.join(".config/heimdall").exists());
+    assert!(
+        home.join(".config").is_dir(),
+        "only heimdall's own folders go"
+    );
+    // A folder holding something else stays.
+    assert!(st.path().join(".heimdall/notes.txt").is_file());
+    assert!(!st.path().join(".heimdall/config.json").exists());
+}
+
+#[test]
+fn logout_tells_of_a_key_left_in_the_environment() {
+    let (srv, st) = (FakeServer::start(202, None), Station::new());
+    let mut cmd = st.command(Some(&srv), &["logout"]);
+    cmd.env("HEIMDALL_API_KEY", KEY);
+    let r = Station::run_cmd(cmd);
+    assert_eq!(r.code, 0);
+    assert!(
+        r.stdout.contains("HEIMDALL_API_KEY is still set"),
+        "{}",
+        r.stdout
+    );
+}

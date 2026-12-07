@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use clap::{CommandFactory, FromArgMatches};
@@ -12,12 +12,12 @@ use serde_json::{Map, Value, json};
 use crate::VERSION;
 use crate::api::{Client, TERMINAL};
 use crate::cli::{
-    Cli, Command, Common, ConfigureArgs, ListArgs, SatellitesArgs, StatusArgs, UploadArgs,
-    WhoamiArgs,
+    Cli, Command, Common, ConfigureArgs, ListArgs, LogoutArgs, SatellitesArgs, StatusArgs,
+    UploadArgs, WhoamiArgs,
 };
 use crate::config::{self, Config};
 use crate::error::{Error, Result};
-use crate::metadata::{Upload, build, truthy};
+use crate::metadata::{Upload, build, tidy, truthy};
 use crate::satdump;
 
 pub const EXIT_OK: u8 = 0;
@@ -319,7 +319,7 @@ fn satellite_source(
         let name = args
             .satdump
             .as_deref()
-            .and_then(|d| satdump::source_name(Path::new(d)).ok().flatten());
+            .and_then(|d| satdump::source_name(d).ok().flatten());
         return name.map_or("SatDump product.cbor".to_owned(), |n| {
             format!("SatDump product.cbor ({n})")
         });
@@ -332,14 +332,22 @@ fn satellite_source(
         .unwrap_or_else(|| "the metadata file".to_owned())
 }
 
-/// The server's record of the satellite, or None if it can't be had (unknown, or no connection).
-fn satellite_info(common: &Common, cfg: &Config, norad: i64) -> Option<Value> {
-    let api = client(common, cfg, false).ok()?;
-    let sats = api.satellites().ok()?;
-    sats.as_array()?
-        .iter()
-        .find(|s| s.get("norad_id").and_then(Value::as_i64) == Some(norad))
-        .cloned()
+/// The server's satellite list, fetched once per run (None: it can't be had, e.g. no connection).
+#[derive(Default)]
+struct Satellites(Option<Option<Vec<Value>>>);
+
+impl Satellites {
+    /// The server's record of the satellite, or None if it can't be had (unknown, or no connection).
+    fn info(&mut self, common: &Common, cfg: &Config, norad: i64) -> Option<Value> {
+        let list = self.0.get_or_insert_with(|| {
+            let api = client(common, cfg, false).ok()?;
+            api.satellites().ok()?.as_array().cloned()
+        });
+        list.as_ref()?
+            .iter()
+            .find(|s| s.get("norad_id").and_then(Value::as_i64) == Some(norad))
+            .cloned()
+    }
 }
 
 fn describe_target(
@@ -373,11 +381,13 @@ fn describe_target(
     )
 }
 
-fn cmd_upload(mut args: UploadArgs, cfg: &Config) -> Result<u8> {
+/// One capture: build it, then show (--dry-run) or send it. Progress is printed as it happens (unless
+/// --json); the result is returned for the caller to print.
+fn upload_one(mut args: UploadArgs, cfg: &Config, sats: &mut Satellites) -> Result<Outcome> {
     let json = args.common.json;
     let explicit_sat = args.sat_norad.is_some();
     let folder_sat = match &args.satdump {
-        Some(dir) => satdump::identify(Path::new(dir))?,
+        Some(dir) => satdump::identify(dir)?,
         None => None,
     };
     let mut defaulted = HashSet::new();
@@ -413,7 +423,7 @@ fn cmd_upload(mut args: UploadArgs, cfg: &Config) -> Result<u8> {
     let info = if json {
         None
     } else {
-        satellite_info(&args.common, cfg, norad)
+        sats.info(&args.common, cfg, norad)
     };
 
     if args.dry_run {
@@ -443,8 +453,11 @@ fn cmd_upload(mut args: UploadArgs, cfg: &Config) -> Result<u8> {
         human.push_str(&lines.join("\n"));
         let data =
             json!({ "metadata": upload.metadata, "files": files, "satellite_source": source });
-        out(json, &human, &data);
-        return Ok(EXIT_OK);
+        return Ok(Outcome {
+            code: EXIT_OK,
+            human,
+            data,
+        });
     }
 
     let api = client(&args.common, cfg, true)?;
@@ -457,19 +470,188 @@ fn cmd_upload(mut args: UploadArgs, cfg: &Config) -> Result<u8> {
     let accepted = api.upload(&upload.metadata, &upload.files)?;
     let id = show(accepted.get("id"));
     if !args.wait {
-        out(
-            json,
-            &format!("✓ Accepted: {id}\n  Follow it with: heimdall status {id} --wait"),
-            &accepted,
-        );
-        return Ok(EXIT_OK);
+        let human = format!("✓ Accepted: {id}\n  Follow it with: heimdall status {id} --wait");
+        return Ok(Outcome {
+            code: EXIT_OK,
+            human,
+            data: accepted,
+        });
     }
     if !json {
         say(&format!("✓ Accepted: {id}"));
     }
     let done = wait_for(&api, json, args.timeout, args.poll, &id)?;
-    out(json, &describe_result(&done), &done);
-    Ok(outcome(&done))
+    Ok(Outcome {
+        code: outcome(&done),
+        human: describe_result(&done),
+        data: done,
+    })
+}
+
+/// What one upload printed at the end: its exit status, and the result as text and as JSON.
+struct Outcome {
+    code: u8,
+    human: String,
+    data: Value,
+}
+
+fn cmd_upload(mut args: UploadArgs, cfg: &Config) -> Result<u8> {
+    let json = args.common.json;
+    // Nothing named to upload: the SatDump scans in this folder and below.
+    let implicit = args.satdump.is_none()
+        && args.metadata.is_none()
+        && args.files.is_empty()
+        && args.channel.is_empty()
+        && args.composite.is_empty();
+    let root = match (&args.satdump, implicit) {
+        (Some(dir), _) => dir.clone(),
+        (None, true) => PathBuf::from("."),
+        (None, false) => {
+            let one = upload_one(args, cfg, &mut Satellites::default())?;
+            out(json, &one.human, &one.data);
+            return Ok(one.code);
+        }
+    };
+    let (scans, duplicates) = satdump::find_scans(&root)?;
+    let depth = satdump::SEARCH_DEPTH;
+    match scans.len() {
+        0 if implicit => Err(Error::usage(format!(
+            "nothing to upload: no SatDump scan (product.cbor) in this folder or {depth} levels below it; \
+             give channel image files, --composite FILE:MODE or --satdump DIR"
+        ))),
+        0 => Err(Error::usage(format!(
+            "no product.cbor in {} or {depth} levels below it: give the folder of a SatDump scan",
+            tidy(&root).display()
+        ))),
+        1 => {
+            args.satdump = scans.into_iter().next();
+            let one = upload_one(args, cfg, &mut Satellites::default())?;
+            out(json, &one.human, &one.data);
+            Ok(one.code)
+        }
+        _ => upload_scans(args, cfg, &root, scans, duplicates),
+    }
+}
+
+/// Several SatDump scans: each its own capture, newest first. A scan that fails doesn't stop the others,
+/// but a refused key, the upload limit or no connection does (they would fail the same way).
+fn upload_scans(
+    args: UploadArgs,
+    cfg: &Config,
+    root: &Path,
+    scans: Vec<PathBuf>,
+    duplicates: usize,
+) -> Result<u8> {
+    let json = args.common.json;
+    let single: Vec<&str> = [
+        (args.captured_at.is_some(), "--captured-at"),
+        (args.scan_end.is_some(), "--scan-end"),
+        (
+            !args.files.is_empty() || !args.channel.is_empty(),
+            "channel files",
+        ),
+        (!args.composite.is_empty(), "--composite"),
+    ]
+    .into_iter()
+    .filter_map(|(given, what)| given.then_some(what))
+    .collect();
+    if !single.is_empty() {
+        return Err(Error::usage(format!(
+            "{} describe one capture, but {} holds {} SatDump scans: give the folder of one",
+            single.join(", "),
+            tidy(root).display(),
+            scans.len()
+        )));
+    }
+
+    let total = scans.len();
+    if !json {
+        let skipped = match duplicates {
+            0 => String::new(),
+            1 => " (1 duplicate copy of a scan left out)".to_owned(),
+            n => format!(" ({n} duplicate copies of scans left out)"),
+        };
+        let what = if args.dry_run {
+            "showing them (dry run, nothing sent)"
+        } else {
+            "uploading"
+        };
+        say(&format!(
+            "Found {total} SatDump scans in {}{skipped}; {what}, newest first.",
+            tidy(root).display()
+        ));
+    }
+    let mut sats = Satellites::default();
+    let mut results = vec![];
+    let (mut done, mut held, mut failed) = (0, 0, 0);
+    for (i, folder) in scans.iter().enumerate() {
+        if !json {
+            say(&format!("\n[{}/{total}] {}", i + 1, folder.display()));
+        }
+        let mut one = args.clone();
+        one.satdump = Some(folder.clone());
+        let path = folder.display().to_string();
+        match upload_one(one, cfg, &mut sats) {
+            Ok(result) => {
+                if !json {
+                    say(&result.human);
+                }
+                match result.code {
+                    EXIT_OK => done += 1,
+                    EXIT_FLAGGED => held += 1,
+                    _ => failed += 1,
+                }
+                results.push(
+                    json!({ "folder": path, "exit_code": result.code, "result": result.data }),
+                );
+            }
+            Err(error) => {
+                failed += 1;
+                let (text, data) = describe_error(&error);
+                if !json {
+                    eprintln!("{text}");
+                }
+                let data =
+                    data.unwrap_or_else(|| json!({ "error": error.to_string(), "kind": "local" }));
+                results.push(json!({ "folder": path, "exit_code": EXIT_FAIL, "error": data }));
+                let stop = matches!(
+                    error,
+                    Error::Api {
+                        status: 0 | 401 | 429,
+                        ..
+                    }
+                );
+                if stop {
+                    let left = total - i - 1;
+                    if left > 0 && !json {
+                        err(&format!("stopped: {left} more scan(s) not sent"));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if json {
+        println!("{}", pretty(&Value::Array(results)));
+    } else {
+        let first = if args.dry_run {
+            "ready"
+        } else if args.wait {
+            "published"
+        } else {
+            "accepted"
+        };
+        say(&format!(
+            "\nDone: {done} {first}, {held} held for review, {failed} failed, of {total}."
+        ));
+    }
+    Ok(if failed > 0 {
+        EXIT_FAIL
+    } else if held > 0 {
+        EXIT_FLAGGED
+    } else {
+        EXIT_OK
+    })
 }
 
 // ------------------------------------------------------------------------------------------- the others
@@ -737,54 +919,114 @@ fn cmd_configure(args: ConfigureArgs, mut cfg: Config) -> Result<u8> {
     Ok(EXIT_OK)
 }
 
+/// Forget this computer's settings: delete the config file in use (with --all, every one heimdall reads).
+/// The API key stays valid on the server, so `heimdall configure --api-key` logs in again.
+fn cmd_logout(args: LogoutArgs) -> Result<u8> {
+    let targets = if args.all {
+        config::all_paths()
+    } else {
+        vec![config::config_path()]
+    };
+    let shown = |p: &std::path::Path| std::path::absolute(p).unwrap_or(p.to_path_buf());
+    let mut removed = Vec::new();
+    for path in &targets {
+        if config::remove(path)? {
+            removed.push(shown(path));
+        }
+    }
+    let next = config::config_path();
+    let still = next.is_file().then(|| shown(&next));
+    let env_key = std::env::var("HEIMDALL_API_KEY").is_ok_and(|k| !k.is_empty());
+
+    let mut lines = if removed.is_empty() {
+        vec![format!(
+            "Not logged in: no settings at {}.",
+            shown(&targets[0]).display()
+        )]
+    } else {
+        let mut lines = vec!["Logged out. Removed:".to_owned()];
+        lines.extend(removed.iter().map(|p| format!("  {}", p.display())));
+        lines
+    };
+    if let Some(path) = &still {
+        lines.push(format!(
+            "Settings now come from {}: run `heimdall logout` again to remove it too, or `heimdall logout --all`.",
+            path.display()
+        ));
+    }
+    if env_key {
+        lines.push(
+            "HEIMDALL_API_KEY is still set in this shell, so commands still use that key: `unset HEIMDALL_API_KEY`."
+                .to_owned(),
+        );
+    }
+    if !removed.is_empty() && still.is_none() {
+        lines.push(
+            "Your API key still works: log in again with `heimdall configure --api-key KEY`."
+                .to_owned(),
+        );
+    }
+    let data = json!({
+        "removed": removed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "config_in_use": still.map(|p| p.display().to_string()),
+        "env_api_key": env_key,
+    });
+    out(args.common.json, &lines.join("\n"), &data);
+    Ok(EXIT_OK)
+}
+
 // ------------------------------------------------------------------------------------------- entry point
 
-fn report(error: Error, json: bool) -> u8 {
+/// How an error is told: the line for stderr, and with --json the object for stdout (None: not printed).
+fn describe_error(error: &Error) -> (String, Option<Value>) {
     match error {
-        Error::Usage(message) => {
-            err(&message);
-            if json {
-                println!("{}", pretty(&json!({ "error": message, "kind": "usage" })));
-            }
-            EXIT_USAGE
-        }
+        Error::Usage(message) => (
+            format!("heimdall: {message}"),
+            Some(json!({ "error": message, "kind": "usage" })),
+        ),
         Error::Api {
             status,
             message,
             retry_after,
         } => {
-            if json {
-                let data = json!({
-                    "error": message,
-                    "kind": if status == 0 { "network" } else { "http" },
-                    "http_status": if status == 0 { Value::Null } else { json!(status) },
-                    "retry_after": retry_after,
-                });
-                println!("{}", pretty(&data));
-            }
-            match status {
-                401 => err(&format!("the server didn't accept the API key: {message}")),
+            let data = json!({
+                "error": message,
+                "kind": if *status == 0 { "network" } else { "http" },
+                "http_status": if *status == 0 { Value::Null } else { json!(status) },
+                "retry_after": retry_after,
+            });
+            let text = match status {
+                401 => format!("the server didn't accept the API key: {message}"),
                 429 => {
                     let wait = retry_after
                         .map(|s| format!(" (try again in {} min)", s / 60 + 1))
                         .unwrap_or_default();
-                    err(&format!("upload limit reached: {message}{wait}"));
+                    format!("upload limit reached: {message}{wait}")
                 }
                 403 if message.contains("not open for contributions") => {
-                    let first = message.split(". See ").next().unwrap_or(&message);
-                    err(&format!(
+                    let first = message.split(". See ").next().unwrap_or(message);
+                    format!(
                         "{first}. Run `heimdall satellites` for the list, or ask an admin to add it."
-                    ));
+                    )
                 }
-                0 | 403 | 404 | 409 | 413 | 415 | 422 => err(&message),
-                _ => err(&format!("{message} (HTTP {status})")),
-            }
-            EXIT_FAIL
+                0 | 403 | 404 | 409 | 413 | 415 | 422 => message.clone(),
+                _ => format!("{message} (HTTP {status})"),
+            };
+            (format!("heimdall: {text}"), Some(data))
         }
-        Error::Fatal(message) => {
-            eprintln!("{message}");
-            EXIT_FAIL
-        }
+        Error::Fatal(message) => (message.clone(), None),
+    }
+}
+
+fn report(error: Error, json: bool) -> u8 {
+    let (text, data) = describe_error(&error);
+    if let (true, Some(data)) = (json, data) {
+        println!("{}", pretty(&data));
+    }
+    eprintln!("{text}");
+    match error {
+        Error::Usage(_) => EXIT_USAGE,
+        _ => EXIT_FAIL,
     }
 }
 
@@ -820,6 +1062,10 @@ pub fn run(argv: Vec<OsString>) -> u8 {
         return EXIT_USAGE;
     };
     let json = cmd.common().json;
+    if let Command::Logout(a) = cmd {
+        // Needs no settings, so even an unreadable config file can be removed.
+        return cmd_logout(a).unwrap_or_else(|e| report(e, json));
+    }
     let result = config::load().and_then(|cfg| match cmd {
         Command::Upload(a) => cmd_upload(a, &cfg),
         Command::Status(a) => cmd_status(a, &cfg),
@@ -827,6 +1073,7 @@ pub fn run(argv: Vec<OsString>) -> u8 {
         Command::Satellites(a) => cmd_satellites(a, &cfg),
         Command::Whoami(a) => cmd_whoami(a, &cfg),
         Command::Configure(a) => cmd_configure(a, cfg),
+        Command::Logout(_) => unreachable!("handled above"),
     });
     result.unwrap_or_else(|e| report(e, json))
 }

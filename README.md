@@ -11,7 +11,7 @@ Command-line tools for Heimdall contributors. Upload the geostationary images yo
 Each [release](../../releases) has a ready-made program for Linux (x86-64, and ARM for Raspberry Pi: `aarch64` for a 64-bit OS, `armv7` for 32-bit), macOS (Apple silicon and Intel) and Windows, with a `SHA256SUMS` file. The release notes list which file is for which machine. For example, on a Raspberry Pi with a 64-bit OS:
 
 ```sh
-V=0.2.0
+V=0.2.1
 gh release download v$V -R epiHATR/heimdall-cli -p "heimdall-$V-aarch64-unknown-linux-musl.tar.gz" -p SHA256SUMS
 shasum -a 256 -c SHA256SUMS --ignore-missing
 tar -xzf heimdall-$V-aarch64-unknown-linux-musl.tar.gz
@@ -67,6 +67,15 @@ A flag wins over an environment variable, which wins over the config file. The c
 
 So a folder can have its own settings, for example a second station or another server. `heimdall configure --local …` creates the folder's file, starting from the settings in use, so it has your key too. After that, `heimdall configure` in that folder changes the folder's file.
 
+### Log out
+
+```sh
+heimdall logout          # removes the config file in use: your key, server and upload defaults
+heimdall logout --all    # removes every config file heimdall reads (this folder's, home, old location, $HEIMDALL_CONFIG)
+```
+
+This only forgets the settings on this computer. Your API key stays valid, so `heimdall configure --api-key …` logs you in again. To stop a key working anywhere, revoke it on your account page. A key set in `HEIMDALL_API_KEY` is still used until you unset it.
+
 Version 0.1 kept its settings in `~/.config/heimdall/config.json`. That file is still read until `~/.heimdall/config.json` exists, and the next `heimdall configure` saves to the new place.
 
 ## Upload
@@ -92,11 +101,21 @@ heimdall upload --sat 43823 --captured-at 2026-12-05T03:00Z ch4.png:10.5      # 
 
 ### From a SatDump folder (best)
 
-SatDump writes one folder per scan, for example `IMAGES/GK-2A/2026-12-06_14-40-06/`. It holds `product.cbor` (the scan's description), the raw channel PNGs and its renderings. Point the CLI at that folder:
+SatDump writes one folder per scan, for example `IMAGES/GK-2A/2026-12-06_14-40-06/`. It holds `product.cbor` (the scan's description), the raw channel PNGs and its renderings. Run `heimdall upload` in that folder, with nothing else: without image files, `--composite` or `--metadata`, it uploads the SatDump scan in the current folder.
 
 ```sh
-heimdall upload --satdump "live_output/2026-12-06_14-33_gk2a_lrit_1.69214 GHz/IMAGES/GK-2A/2026-12-06_14-40-06" --wait
+cd "live_output/2026-12-06_14-33_gk2a_lrit_1.69214 GHz/IMAGES/GK-2A/2026-12-06_14-40-06"
+heimdall upload --wait
 ```
+
+Or name the folder from anywhere with `--satdump`. It needn't be the scan's own folder: when the folder has no `product.cbor`, its subfolders are searched, up to 5 levels down (hidden folders and links are skipped). So a pass folder or the whole `live_output` works too:
+
+```sh
+heimdall upload --satdump "live_output/2026-12-06_14-33_gk2a_lrit_1.69214 GHz" --dry-run   # every scan of one pass
+heimdall upload --satdump live_output                                                     # every scan of every pass
+```
+
+When it finds several scans, each one becomes its own capture, newest first, and a summary follows. When overlapping passes recorded the same scan, only the fullest copy goes. A scan that fails doesn't stop the others, but a refused key, the upload limit or a lost connection does. With `--json` it prints a list with one entry per scan: `{"folder", "exit_code", "result"}`, or `"error"` in place of `"result"`. The exit status is 1 if any scan failed, else 3 if any was held for review. Flags that describe one capture (`--captured-at`, `--scan-end`, extra channel files, `--composite`) need one scan's folder. The server rejects a scan you've already uploaded, so for ongoing uploads after each pass, use satdump-client: it remembers what it sent.
 
 From `product.cbor` it takes:
 
@@ -132,7 +151,7 @@ heimdall upload --sat 43823 --captured-at 2026-12-05T03:00Z IR105.png \
 | `--scan-end TIME` | When the scan ended |
 | `--image-type regional` | For a partial disk (also give `--sub-lon`, `--disk-center` and `--disk-radius`) |
 | `--license` | `CC-BY-4.0` (default), `CC-BY-SA-4.0` or `CC0-1.0` |
-| `--satdump DIR` | Read a SatDump scan folder (with `product.cbor`): channels with calibration and geometry, plus `*_map.png` as the overlay. Flags override it |
+| `--satdump DIR` | A SatDump scan folder (with `product.cbor`), or a folder above scans (searched 5 levels down; each scan is uploaded). Default: the current folder, when no image files, `--composite` or `--metadata` are given |
 | `--metadata FILE.json` | Start from a full metadata document, for fields without a flag (such as calibration). Its files are read from the same folder |
 
 Times can be written `2026-12-05T03:00:00Z`, `2026-12-05 03:00` (taken as UTC), `20261205T0300` or `2026-12-05_03-00-00`.

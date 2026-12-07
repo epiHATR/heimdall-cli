@@ -1,6 +1,8 @@
 //! The command line: commands, flags and their help.
 
 use clap::builder::{PossibleValuesParser, TypedValueParser};
+use std::path::PathBuf;
+
 use clap::{Args, Parser, Subcommand};
 
 const EPILOG: &str = "\
@@ -66,7 +68,18 @@ pub enum Command {
         infer_long_args = true
     )]
     Configure(ConfigureArgs),
+    /// remove your saved API key, server and upload defaults from this computer
+    #[command(
+        long_about = LOGOUT_ABOUT,
+        args_override_self = true,
+        infer_long_args = true
+    )]
+    Logout(LogoutArgs),
 }
+
+const LOGOUT_ABOUT: &str = "Remove your saved API key, server and upload defaults: deletes the config file in use \
+(.heimdall/config.json here if there is one, else ~/.heimdall/config.json, or $HEIMDALL_CONFIG). The key itself \
+stays valid on the server: log in again any time with `heimdall configure --api-key KEY`.";
 
 impl Command {
     pub fn common(&self) -> &Common {
@@ -77,6 +90,7 @@ impl Command {
             Command::Satellites(a) => &a.common,
             Command::Whoami(a) => &a.common,
             Command::Configure(a) => &a.common,
+            Command::Logout(a) => &a.common,
         }
     }
 }
@@ -148,10 +162,12 @@ pub struct UploadArgs {
     /// uncalibrated IR: cold_bright (decoded imagery, the default) or warm_bright (raw counts)
     #[arg(long, value_parser = ["cold_bright", "warm_bright"], help_heading = "What")]
     pub polarity: Option<String>,
-    /// a SatDump scan folder (with product.cbor): sends its channels with their calibration and exact
-    /// geometry, plus its *_map.png as the overlay; time and satellite come from the folder
+    /// a SatDump scan folder (with product.cbor), or a folder above scans: searched 5 levels down, each scan
+    /// found is uploaded, newest first. Sends each scan's channels with their calibration and exact
+    /// geometry, plus its *_map.png as the overlay; time and satellite come from the folder. Default: the
+    /// current folder, when no image files, --composite or --metadata are given
     #[arg(long, value_name = "DIR", help_heading = "What")]
-    pub satdump: Option<String>,
+    pub satdump: Option<PathBuf>,
     /// start from a metadata document (for fields without a flag, e.g. calibration); its files are read
     /// from the same folder
     #[arg(long, value_name = "FILE.json", help_heading = "What")]
@@ -287,6 +303,16 @@ pub struct ConfigureArgs {
     /// whenever heimdall runs here
     #[arg(long)]
     pub local: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct LogoutArgs {
+    #[command(flatten)]
+    pub common: Common,
+    /// remove every config file heimdall reads: this folder's, ~/.heimdall/config.json, the old
+    /// ~/.config/heimdall/config.json and $HEIMDALL_CONFIG
+    #[arg(long)]
+    pub all: bool,
 }
 
 /// The flags as a test would type them after `heimdall upload`.
