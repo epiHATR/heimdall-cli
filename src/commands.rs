@@ -332,14 +332,18 @@ fn satellite_source(
         .unwrap_or_else(|| "the metadata file".to_owned())
 }
 
-/// The server's satellite list, fetched once per run (None: it can't be had, e.g. no connection).
+/// What the server says, fetched once per run: its satellite list and its upload limits (None: it can't
+/// be had, e.g. no connection or an older server; the server still checks every upload itself).
 #[derive(Default)]
-struct Satellites(Option<Option<Vec<Value>>>);
+struct Server {
+    satellites: Option<Option<Vec<Value>>>,
+    limits: Option<Option<Value>>,
+}
 
-impl Satellites {
+impl Server {
     /// The server's record of the satellite, or None if it can't be had (unknown, or no connection).
     fn info(&mut self, common: &Common, cfg: &Config, norad: i64) -> Option<Value> {
-        let list = self.0.get_or_insert_with(|| {
+        let list = self.satellites.get_or_insert_with(|| {
             let api = client(common, cfg, false).ok()?;
             api.satellites().ok()?.as_array().cloned()
         });
@@ -348,6 +352,59 @@ impl Satellites {
             .find(|s| s.get("norad_id").and_then(Value::as_i64) == Some(norad))
             .cloned()
     }
+
+    /// The server's per-upload limits (`GET /v1/limits`).
+    fn limits(&mut self, common: &Common, cfg: &Config) -> Option<Value> {
+        self.limits
+            .get_or_insert_with(|| client(common, cfg, false).ok()?.limits().ok())
+            .clone()
+    }
+}
+
+/// Megabytes as the server writes them: "16", "0.5".
+fn mb(bytes: u64) -> String {
+    let n = bytes as f64 / (1024.0 * 1024.0);
+    let rounded = (n * 10.0).round() / 10.0;
+    format!("{rounded}")
+}
+
+/// Refuse, before sending, a capture the server would refuse for its size: no quota is used, nothing is
+/// uploaded. Same rules and messages as the server's.
+fn check_limits(
+    limits: &Value,
+    files: &[(String, PathBuf)],
+    sizes: &[u64],
+    total: u64,
+) -> Result<()> {
+    let limit = |key: &str| limits.get(key).and_then(Value::as_u64);
+    if let Some(max) = limit("max_files") {
+        if files.len() as u64 > max {
+            let s = if max == 1 { "" } else { "s" };
+            return Err(Error::usage(format!(
+                "a capture can have at most {max} file{s} (this one has {})",
+                files.len()
+            )));
+        }
+    }
+    if let Some(max) = limit("max_file_bytes") {
+        if let Some(((name, _), size)) = files.iter().zip(sizes).find(|(_, size)| **size > max) {
+            return Err(Error::usage(format!(
+                "'{name}' is {:.1} MB; the limit is {} MB per file",
+                *size as f64 / (1024.0 * 1024.0),
+                mb(max)
+            )));
+        }
+    }
+    if let Some(max) = limit("max_capture_bytes") {
+        if total > max {
+            return Err(Error::usage(format!(
+                "this capture is {:.1} MB; the limit is {} MB per capture",
+                total as f64 / (1024.0 * 1024.0),
+                mb(max)
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn describe_target(
@@ -383,7 +440,7 @@ fn describe_target(
 
 /// One capture: build it, then show (--dry-run) or send it. Progress is printed as it happens (unless
 /// --json); the result is returned for the caller to print.
-fn upload_one(mut args: UploadArgs, cfg: &Config, sats: &mut Satellites) -> Result<Outcome> {
+fn upload_one(mut args: UploadArgs, cfg: &Config, server: &mut Server) -> Result<Outcome> {
     let json = args.common.json;
     let explicit_sat = args.sat_norad.is_some();
     let folder_sat = match &args.satdump {
@@ -413,6 +470,9 @@ fn upload_one(mut args: UploadArgs, cfg: &Config, sats: &mut Satellites) -> Resu
         sizes.push(meta.len());
     }
     let total = sizes.iter().sum();
+    if let Some(limits) = server.limits(&args.common, cfg) {
+        check_limits(&limits, &upload.files, &sizes, total)?;
+    }
     let norad = upload.metadata["satellite"]
         .get("norad_id")
         .and_then(Value::as_i64)
@@ -423,7 +483,7 @@ fn upload_one(mut args: UploadArgs, cfg: &Config, sats: &mut Satellites) -> Resu
     let info = if json {
         None
     } else {
-        sats.info(&args.common, cfg, norad)
+        server.info(&args.common, cfg, norad)
     };
 
     if args.dry_run {
@@ -507,7 +567,7 @@ fn cmd_upload(mut args: UploadArgs, cfg: &Config) -> Result<u8> {
         (Some(dir), _) => dir.clone(),
         (None, true) => PathBuf::from("."),
         (None, false) => {
-            let one = upload_one(args, cfg, &mut Satellites::default())?;
+            let one = upload_one(args, cfg, &mut Server::default())?;
             out(json, &one.human, &one.data);
             return Ok(one.code);
         }
@@ -525,7 +585,7 @@ fn cmd_upload(mut args: UploadArgs, cfg: &Config) -> Result<u8> {
         ))),
         1 => {
             args.satdump = scans.into_iter().next();
-            let one = upload_one(args, cfg, &mut Satellites::default())?;
+            let one = upload_one(args, cfg, &mut Server::default())?;
             out(json, &one.human, &one.data);
             Ok(one.code)
         }
@@ -581,7 +641,7 @@ fn upload_scans(
             tidy(root).display()
         ));
     }
-    let mut sats = Satellites::default();
+    let mut server = Server::default();
     let mut results = vec![];
     let (mut done, mut held, mut failed) = (0, 0, 0);
     for (i, folder) in scans.iter().enumerate() {
@@ -591,7 +651,7 @@ fn upload_scans(
         let mut one = args.clone();
         one.satdump = Some(folder.clone());
         let path = folder.display().to_string();
-        match upload_one(one, cfg, &mut sats) {
+        match upload_one(one, cfg, &mut server) {
             Ok(result) => {
                 if !json {
                     say(&result.human);
@@ -795,12 +855,15 @@ fn cmd_satellites(args: SatellitesArgs, cfg: &Config) -> Result<u8> {
 
 fn cmd_whoami(args: WhoamiArgs, cfg: &Config) -> Result<u8> {
     let common = &args.common;
-    let me = client(common, cfg, true)?.me()?;
+    let api = client(common, cfg, true)?;
+    let mut me = api.me()?;
+    // Servers before 0.2.5 have no /v1/me/limits: show the rest without it.
+    let limits = api.my_limits().ok();
     let active = me.get("keys").and_then(Value::as_array).map_or(0, |keys| {
         keys.iter().filter(|k| !truthy(k.get("revoked_at"))).count()
     });
     let key = config::api_key(common.api_key.as_deref(), cfg);
-    let human = [
+    let mut lines = vec![
         format!(
             "{} <{}>",
             show(me.get("display_name")),
@@ -808,6 +871,14 @@ fn cmd_whoami(args: WhoamiArgs, cfg: &Config) -> Result<u8> {
         ),
         format!("  Role:     {}", show(me.get("role"))),
         format!("  Tier:     {}", show(me.get("tier"))),
+    ];
+    if let Some(l) = &limits {
+        lines.extend(describe_limits(
+            l,
+            me.get("role").and_then(Value::as_str) == Some("admin"),
+        ));
+    }
+    lines.extend([
         format!(
             "  Server:   {}",
             config::api_url(common.api_url.as_deref(), cfg)
@@ -816,10 +887,42 @@ fn cmd_whoami(args: WhoamiArgs, cfg: &Config) -> Result<u8> {
             "  Key:      {} ({active} active)",
             config::mask(key.as_deref())
         ),
-    ]
-    .join("\n");
-    out(common.json, &human, &me);
+    ]);
+    if let (Some(l), Value::Object(m)) = (limits, &mut me) {
+        m.insert("limits".to_owned(), l);
+    }
+    out(common.json, &lines.join("\n"), &me);
     Ok(EXIT_OK)
+}
+
+/// `whoami`'s lines about quotas: what's used of the hour and the day, and what one upload may hold.
+fn describe_limits(l: &Value, admin: bool) -> Vec<String> {
+    let n = |key: &str| l.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let quota = if truthy(l.get("unlimited")) {
+        if admin {
+            "none (admins aren't limited)".to_owned()
+        } else {
+            "none (switched off on this server)".to_owned()
+        }
+    } else {
+        format!(
+            "{} of {} files this hour (resets in {} min), {} of {} today (UTC)",
+            n("files_this_hour"),
+            n("files_per_hour"),
+            n("hour_resets_in_s").div_ceil(60),
+            human_size(n("bytes_today")),
+            human_size(n("bytes_per_day")),
+        )
+    };
+    vec![
+        format!("  Limits:   {quota}"),
+        format!(
+            "  Uploads:  up to {} MB per file, {} files and {} MB per capture",
+            mb(n("max_file_bytes")),
+            n("max_files"),
+            mb(n("max_capture_bytes"))
+        ),
+    ]
 }
 
 fn cmd_configure(args: ConfigureArgs, mut cfg: Config) -> Result<u8> {
@@ -1102,5 +1205,41 @@ mod tests {
             t,
             "NORAD  NAME\n-----  --------------\n1      GEO-KOMPSAT-2A"
         );
+    }
+
+    #[test]
+    fn megabytes_like_the_server() {
+        assert_eq!(mb(16 * 1024 * 1024), "16");
+        assert_eq!(mb(512 * 1024), "0.5");
+        assert_eq!(mb(100 * 1024 * 1024), "100");
+    }
+
+    #[test]
+    fn limits_refuse_what_the_server_would() {
+        const MB: u64 = 1024 * 1024;
+        let limits =
+            json!({"max_files": 2, "max_file_bytes": 16 * MB, "max_capture_bytes": 20 * MB});
+        let files = |n: usize| -> Vec<(String, PathBuf)> {
+            (0..n)
+                .map(|i| (format!("B{i}.png"), PathBuf::from(format!("B{i}.png"))))
+                .collect()
+        };
+        assert!(check_limits(&limits, &files(2), &[10 * MB, 10 * MB], 20 * MB).is_ok());
+        let err = |f: &[(String, PathBuf)], sizes: &[u64]| {
+            check_limits(&limits, f, sizes, sizes.iter().sum())
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(err(&files(3), &[1, 1, 1]).contains("at most 2 files (this one has 3)"));
+        assert!(
+            err(&files(2), &[MB, 17 * MB])
+                .contains("'B1.png' is 17.0 MB; the limit is 16 MB per file")
+        );
+        assert!(
+            err(&files(2), &[11 * MB, 11 * MB])
+                .contains("this capture is 22.0 MB; the limit is 20 MB per capture")
+        );
+        // A server that publishes no limits: nothing is refused here.
+        assert!(check_limits(&json!({}), &files(30), &[0; 30], 0).is_ok());
     }
 }

@@ -223,7 +223,7 @@ With `--json`, a failure is also printed on stdout as JSON, so a script can tell
 (stop) from a server hiccup (retry) or a capture the server refused (fix it):
 
 ```json
-{"error": "upload limit of 60/hour reached", "kind": "http", "http_status": 429, "retry_after": 1200}
+{"error": "upload limit of 60 files/hour reached", "kind": "http", "http_status": 429, "retry_after": 1200}
 ```
 
 `kind` is `http` (the server answered `http_status`), `network` (couldn't reach it) or `usage` (bad options or files).
@@ -236,8 +236,19 @@ heimdall upload --satdump "$SCAN_DIR" --wait --json
 
 ## Limits
 
-- Up to 24 files per capture and 256 MB per file. Through the public server, one upload (all its files together) can be at most 100 MB, because it passes through Cloudflare.
-- The free tier allows 60 uploads an hour and 2 GB a day. When you reach a limit, the CLI says when to try again.
+Each server sets its own limits. The public server's defaults:
+
+| | Files per hour | Volume per day (UTC) |
+|---|---|---|
+| Free | 60 | 10 GB |
+| Station | 300 | 40 GB |
+
+Every upload, on any tier, can hold at most 24 files, 16 MB per file and 100 MB in all. Accepted files are PNG, JPEG, WebP and TIFF. While processing, the server also rejects an image over 12,000 px on a side and files it already has; it refuses a capture time more than 5 minutes in the future, and a satellite that isn't open (`heimdall satellites`).
+
+- Files count toward the hourly limit, not uploads: a 15-band Himawari or FY-4A scan uses 15 of them. One station sending 5 images every 10 minutes uses 30 an hour and about 7 GB a day at 10 MB per image, which fits the free tier. Satellites with many bands need the Station tier (ask the server's admin).
+- Before sending, the CLI checks the capture against the server's limits (`GET /v1/limits`). A capture that's too large is refused with exit code 2: nothing is uploaded and nothing counts toward your limits.
+- `heimdall whoami` shows how much of this hour's and today's quota you've used, and when each resets.
+- When you reach a limit, the server answers 429 and the CLI says when to try again. A refused upload doesn't count.
 
 ## Development
 

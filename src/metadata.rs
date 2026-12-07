@@ -17,7 +17,6 @@ use crate::satdump;
 pub const MODES: [&str; 3] = ["color", "overlay", "lrit-fd"];
 /// Modes a composite may add next to raw channels.
 const CHANNEL_EXTRA_MODES: [&str; 1] = ["overlay"];
-pub const MAX_FILES: usize = 24;
 
 // Band names as SatDump and the agencies write them: IR105, VI006, WV063, SW038, NR016 (AMI),
 // VIS006, IR108, HRV (SEVIRI), VIS06, IR38 (FCI), C13 (ABI/AGRI), B13 (AHI), and generic IR/VIS/WV.
@@ -456,11 +455,6 @@ pub fn build(opts: &UploadArgs) -> Result<Upload> {
         return Err(Error::usage(format!(
             "two files would upload as the same name: {}; rename one",
             dupes.join(", ")
-        )));
-    }
-    if files.len() > MAX_FILES {
-        return Err(Error::usage(format!(
-            "at most {MAX_FILES} files per capture"
         )));
     }
     if let Some((name, _)) = files.iter().find(|(n, _)| !SAFE_NAME.is_match(n)) {

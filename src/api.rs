@@ -98,6 +98,16 @@ impl Client {
         self.get("/v1/satellites", &[])
     }
 
+    /// What one upload may hold, and each tier's quotas (servers before 0.2.5 answer 404).
+    pub fn limits(&self) -> Result<Value> {
+        self.get("/v1/limits", &[])
+    }
+
+    /// The key's account: its tier's quotas and what it has used of them.
+    pub fn my_limits(&self) -> Result<Value> {
+        self.get("/v1/me/limits", &[])
+    }
+
     pub fn contribution(&self, id: &str) -> Result<Value> {
         self.get(&format!("/v1/contributions/{id}"), &[])
     }

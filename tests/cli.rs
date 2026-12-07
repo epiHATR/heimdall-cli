@@ -23,6 +23,18 @@ struct FakeServer {
     url: String,
     requests: Arc<Mutex<Vec<Request>>>,
     statuses: Arc<Mutex<VecDeque<&'static str>>>,
+    limits: Arc<Mutex<Value>>,
+}
+
+const MB: u64 = 1024 * 1024;
+
+/// What `GET /v1/limits` answers unless a test changes it: the server's defaults.
+fn default_limits() -> Value {
+    json!({
+        "enabled": true, "max_file_bytes": 16 * MB, "max_files": 24, "max_capture_bytes": 100 * MB,
+        "file_types": ["PNG", "JPEG", "WebP", "TIFF"],
+        "tiers": {"free": {"files_per_hour": 60, "bytes_per_day": 10 * 1024 * MB}},
+    })
 }
 
 impl FakeServer {
@@ -38,7 +50,8 @@ impl FakeServer {
             "processing",
             "published",
         ])));
-        let (log, queue) = (requests.clone(), statuses.clone());
+        let limits = Arc::new(Mutex::new(default_limits()));
+        let (log, queue, published) = (requests.clone(), statuses.clone(), limits.clone());
         std::thread::spawn(move || {
             for mut req in server.incoming_requests() {
                 let mut body = vec![];
@@ -64,6 +77,7 @@ impl FakeServer {
                 let (status, answer, retry) = if r.headers.get("x-api-key").map(String::as_str)
                     != Some(KEY)
                     && path != "/v1/satellites"
+                    && path != "/v1/limits"
                 {
                     (401, json!({"detail": "missing or invalid API key"}), false)
                 } else if r.method == "POST" && path == "/v1/contributions" {
@@ -95,6 +109,23 @@ impl FakeServer {
                          "accepting_contributions": true},
                     ]);
                     (200, sats, false)
+                } else if path == "/v1/limits" && !published.lock().unwrap().is_null() {
+                    (200, published.lock().unwrap().clone(), false)
+                } else if path == "/v1/me" {
+                    let me = json!({
+                        "display_name": "Test Station", "email": "station@example.org", "role": "contributor",
+                        "tier": "free", "keys": [{"id": "k-1", "revoked_at": null}],
+                    });
+                    (200, me, false)
+                } else if path == "/v1/me/limits" {
+                    let mine = json!({
+                        "tier": "free", "unlimited": false, "files_per_hour": 60,
+                        "bytes_per_day": 10 * 1024 * MB, "files_this_hour": 12, "bytes_today": 30 * MB,
+                        "hour_resets_in_s": 1500, "day_resets_in_s": 40000, "max_file_bytes": 16 * MB,
+                        "max_files": 24, "max_capture_bytes": 100 * MB,
+                        "file_types": ["PNG", "JPEG", "WebP", "TIFF"],
+                    });
+                    (200, mine, false)
                 } else {
                     (404, json!({"detail": "not found"}), false)
                 };
@@ -115,7 +146,13 @@ impl FakeServer {
             url,
             requests,
             statuses,
+            limits,
         }
+    }
+
+    /// Change what `GET /v1/limits` answers (Null: answer 404, like a server before 0.2.5).
+    fn set_limits(&self, limits: Value) {
+        *self.limits.lock().unwrap() = limits;
     }
 
     fn requests(&self) -> Vec<Request> {
@@ -322,8 +359,8 @@ fn dry_run_sends_nothing() {
     let (srv, st) = (FakeServer::start(202, None), Station::new());
     let r = st.run(&srv, &with(&["--dry-run"]));
     assert_eq!(r.code, 0);
-    let methods: Vec<String> = srv.requests().into_iter().map(|r| r.method).collect();
-    assert!(methods.is_empty() || methods == ["GET"]); // at most the satellite lookup
+    // At most the limits and satellite lookups.
+    assert!(srv.requests().iter().all(|r| r.method == "GET"));
     assert!(r.stdout.contains("\"norad_id\": 43823"));
 }
 
@@ -331,7 +368,9 @@ fn dry_run_sends_nothing() {
 fn dry_run_json_is_the_plan() {
     let (srv, st) = (FakeServer::start(202, None), Station::new());
     let r = st.run(&srv, &with(&["--dry-run", "--json"]));
-    assert!(srv.requests().is_empty()); // --json skips the satellite lookup too
+    // Only the limits lookup: --json skips the satellite one.
+    let urls: Vec<String> = srv.requests().into_iter().map(|r| r.url).collect();
+    assert_eq!(urls, ["/v1/limits"]);
     let plan: Value = serde_json::from_str(&r.stdout).unwrap();
     assert_eq!(plan["satellite_source"], "--sat-norad");
     assert_eq!(
@@ -1039,4 +1078,88 @@ fn the_public_server_is_the_default() {
         "{}",
         r.stdout
     );
+}
+
+#[test]
+fn a_file_over_the_servers_limit_is_refused_before_sending() {
+    let (srv, st) = (FakeServer::start(202, None), Station::new());
+    let mut limits = default_limits();
+    limits["max_file_bytes"] = json!(7); // "\x89PNG vis" is 8 bytes, "\x89PNG ir" 7
+    srv.set_limits(limits);
+    let r = st.run(&srv, &UPLOAD);
+    assert_eq!(r.code, 2, "{}", r.stdout);
+    assert!(
+        r.stderr
+            .contains("'VI006.png' is 0.0 MB; the limit is 0 MB per file"),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        srv.requests().iter().all(|r| r.method == "GET"),
+        "nothing is sent"
+    );
+    // A dry run says so too.
+    assert_eq!(st.run(&srv, &with(&["--dry-run"])).code, 2);
+}
+
+#[test]
+fn a_capture_over_the_servers_limits_is_refused_before_sending() {
+    let (srv, st) = (FakeServer::start(202, None), Station::new());
+    let mut limits = default_limits();
+    limits["max_files"] = json!(1);
+    srv.set_limits(limits);
+    let r = st.run(&srv, &UPLOAD);
+    assert_eq!(r.code, 2);
+    assert!(
+        r.stderr
+            .contains("a capture can have at most 1 file (this one has 2)"),
+        "{}",
+        r.stderr
+    );
+
+    let mut limits = default_limits();
+    limits["max_capture_bytes"] = json!(14); // the two files are 15 bytes
+    srv.set_limits(limits);
+    let r = st.run(&srv, &UPLOAD);
+    assert_eq!(r.code, 2);
+    assert!(
+        r.stderr.contains("the limit is 0 MB per capture"),
+        "{}",
+        r.stderr
+    );
+    assert!(srv.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn an_older_server_without_limits_still_gets_the_upload() {
+    let (srv, st) = (FakeServer::start(202, None), Station::new());
+    srv.set_limits(Value::Null);
+    let r = st.run(&srv, &UPLOAD);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(
+        srv.requests().iter().filter(|r| r.method == "POST").count(),
+        1
+    );
+}
+
+#[test]
+fn whoami_shows_the_quota_and_upload_limits() {
+    let (srv, st) = (FakeServer::start(202, None), Station::new());
+    let r = st.run(&srv, &["whoami", "--apikey", KEY]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stdout
+            .contains("12 of 60 files this hour (resets in 25 min)"),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        r.stdout
+            .contains("up to 16 MB per file, 24 files and 100 MB per capture"),
+        "{}",
+        r.stdout
+    );
+    let r = st.run(&srv, &["whoami", "--apikey", KEY, "--json"]);
+    let me: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(me["limits"]["files_per_hour"], 60);
 }
