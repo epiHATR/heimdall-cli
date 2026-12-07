@@ -125,7 +125,12 @@ jobs:
           bin="target/$TARGET/release/heimdall"
           [ -f "$bin.exe" ] && bin="$bin.exe"
           if [ "${{ matrix.runs }}" = "true" ]; then
-            "$bin" --version | tee /dev/stderr | grep -qxF "heimdall-cli $VERSION"
+            reported=$("$bin" --version | tr -d '\r')   # no tee /dev/stderr: Git Bash on Windows lacks it
+            echo "$reported"
+            if [ "$reported" != "heimdall-cli $VERSION" ]; then
+              echo "::error::the program reports '$reported', expected 'heimdall-cli $VERSION'"
+              exit 1
+            fi
           else
             file "$bin"   # built for another CPU than this runner's
           fi
