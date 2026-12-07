@@ -9,7 +9,7 @@ The easiest way to contribute: upload what [SatDump](https://www.satdump.org) ha
 **1. Install** (Linux, here a Raspberry Pi with a 64-bit OS; for other machines see [Install](#install)):
 
 ```sh
-V=0.2.3; T=aarch64-unknown-linux-musl
+V=0.2.5; T=aarch64-unknown-linux-musl
 curl -LO https://github.com/epiHATR/heimdall-cli/releases/download/v$V/heimdall-$V-$T.tar.gz
 tar -xzf heimdall-$V-$T.tar.gz && sudo install heimdall-$V-$T/heimdall /usr/local/bin/
 ```
@@ -41,7 +41,7 @@ Each scan should go once: running the command again sends the old scans again, w
 Each [release](../../releases) has a ready-made program for Linux (x86-64, and ARM for Raspberry Pi: `aarch64` for a 64-bit OS, `armv7` for 32-bit), macOS (Apple silicon and Intel) and Windows, with a `SHA256SUMS` file. The release notes list which file is for which machine. For example, on a Raspberry Pi with a 64-bit OS:
 
 ```sh
-V=0.2.3
+V=0.2.5
 curl -LO https://github.com/epiHATR/heimdall-cli/releases/download/v$V/heimdall-$V-aarch64-unknown-linux-musl.tar.gz
 curl -LO https://github.com/epiHATR/heimdall-cli/releases/download/v$V/SHA256SUMS
 shasum -a 256 -c SHA256SUMS --ignore-missing
