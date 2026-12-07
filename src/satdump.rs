@@ -395,7 +395,7 @@ pub fn load(target: &Path) -> Result<(Map<String, Value>, Files)> {
 /// `live_output/<pass>/IMAGES/<satellite>/<scan>/`: 4 levels, plus one for the folder above it.
 pub const SEARCH_DEPTH: usize = 5;
 
-const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "tif", "tiff"];
+const IMAGE_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "tif", "tiff", "jp2", "j2k", "bmp"];
 
 /// The SatDump scans at or below `root`, newest first, and how many duplicate copies were left out.
 ///

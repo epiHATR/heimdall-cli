@@ -243,7 +243,7 @@ Each server sets its own limits. The public server's defaults:
 | Free | 60 | 10 GB |
 | Station | 300 | 40 GB |
 
-Every upload, on any tier, can hold at most 24 files, 16 MB per file and 100 MB in all. Accepted files are PNG, JPEG, WebP and TIFF. While processing, the server also rejects an image over 12,000 px on a side and files it already has; it refuses a capture time more than 5 minutes in the future, and a satellite that isn't open (`heimdall satellites`).
+Every upload, on any tier, can hold at most 24 files, 16 MB per file and 100 MB in all. Accepted files are PNG, JPEG, WebP, TIFF, JPEG 2000 and BMP. With `--satdump`, the scan's `product.cbor` goes too when the server takes it (`product_file` in its `/v1/limits`), so the server can check the images against it; it stays home when you override the satellite or time, or add channels. Every image is checked for hidden content (data after the image, a program or script in its metadata) and refused if it has any. While processing, the server also rejects an image over 12,000 px on a side and files it already has; it refuses a capture time more than 5 minutes in the future, and a satellite that isn't open (`heimdall satellites`).
 
 - Files count toward the hourly limit, not uploads: a 15-band Himawari or FY-4A scan uses 15 of them. One station sending 5 images every 10 minutes uses 30 an hour and about 7 GB a day at 10 MB per image, which fits the free tier. Satellites with many bands need the Station tier (ask the server's admin).
 - Before sending, the CLI checks the capture against the server's limits (`GET /v1/limits`). A capture that's too large is refused with exit code 2: nothing is uploaded and nothing counts toward your limits.

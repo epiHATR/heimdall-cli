@@ -361,6 +361,22 @@ impl Server {
     }
 }
 
+/// Send the scan's product.cbor along (the server keeps it as a record, and holds an upload it contradicts
+/// for review) only when it describes the whole upload: a SatDump folder with no extra channel files, and
+/// no satellite or time given that overrides the folder's.
+fn product_describes_upload(args: &UploadArgs, explicit_sat: bool) -> bool {
+    args.satdump.is_some()
+        && args.files.is_empty()
+        && args.channel.is_empty()
+        && !explicit_sat
+        && args.captured_at.is_none()
+}
+
+/// Servers since 0.2.5 say so in `GET /v1/limits`; older ones would refuse the extra file.
+fn server_takes_product(limits: Option<Value>) -> bool {
+    limits.is_some_and(|l| l.get("product_file").and_then(Value::as_bool) == Some(true))
+}
+
 /// Megabytes as the server writes them: "16", "0.5".
 fn mb(bytes: u64) -> String {
     let n = bytes as f64 / (1024.0 * 1024.0);
@@ -462,7 +478,19 @@ fn upload_one(mut args: UploadArgs, cfg: &Config, server: &mut Server) -> Result
             "--station-name needs --station-lat and --station-lon",
         ));
     }
-    let upload = build(&args)?;
+    let mut upload = build(&args)?;
+    if product_describes_upload(&args, explicit_sat)
+        && server_takes_product(server.limits(&args.common, cfg))
+    {
+        if let Some(dir) = &args.satdump {
+            upload
+                .files
+                .push((satdump::PRODUCT.to_owned(), satdump::product_path(dir)?));
+            upload
+                .metadata
+                .insert("product".into(), json!(satdump::PRODUCT));
+        }
+    }
     let mut sizes = vec![];
     for (_, path) in &upload.files {
         let meta = std::fs::metadata(path)

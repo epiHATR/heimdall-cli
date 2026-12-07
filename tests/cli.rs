@@ -1163,3 +1163,67 @@ fn whoami_shows_the_quota_and_upload_limits() {
     let me: Value = serde_json::from_str(&r.stdout).unwrap();
     assert_eq!(me["limits"]["files_per_hour"], 60);
 }
+
+/// The names of the file parts of the upload a run sent.
+fn sent_files(srv: &FakeServer) -> Vec<String> {
+    let req = srv
+        .requests()
+        .into_iter()
+        .find(|r| r.method == "POST")
+        .unwrap();
+    multipart(&req)["files"]
+        .iter()
+        .map(|(name, _)| name.clone().unwrap())
+        .collect()
+}
+
+#[test]
+fn product_cbor_goes_along_when_the_server_takes_it() {
+    let (srv, st) = (FakeServer::start(202, None), Station::new());
+    let mut limits = default_limits();
+    limits["product_file"] = json!(true);
+    srv.set_limits(limits);
+    let scan = st.path().join("scan");
+    satdump_scan(&scan, 1796568006, b"\x89PNG ir");
+    let r = in_folder(&st, &srv, &scan, &["upload", "--apikey", KEY]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(sent_files(&srv), ["IR105.png", "product.cbor"]);
+    let req = srv
+        .requests()
+        .into_iter()
+        .find(|r| r.method == "POST")
+        .unwrap();
+    assert_eq!(metadata_of(&req)["product"], "product.cbor");
+    let product = &multipart(&req)["files"][1].1;
+    assert_eq!(product, &fs::read(scan.join("product.cbor")).unwrap());
+}
+
+#[test]
+fn product_cbor_stays_home_for_older_servers_and_overridden_scans() {
+    // A server that doesn't say it takes product.cbor.
+    let (srv, st) = (FakeServer::start(202, None), Station::new());
+    let scan = st.path().join("scan");
+    satdump_scan(&scan, 1796568006, b"\x89PNG ir");
+    assert_eq!(
+        in_folder(&st, &srv, &scan, &["upload", "--apikey", KEY]).code,
+        0
+    );
+    assert_eq!(sent_files(&srv), ["IR105.png"]);
+
+    // A server that does, but the time is given by hand: the product would contradict the upload.
+    let (srv, st) = (FakeServer::start(202, None), Station::new());
+    let mut limits = default_limits();
+    limits["product_file"] = json!(true);
+    srv.set_limits(limits);
+    let scan = st.path().join("scan");
+    satdump_scan(&scan, 1796568006, b"\x89PNG ir");
+    let argv = [
+        "upload",
+        "--apikey",
+        KEY,
+        "--captured-at",
+        "2026-12-06T14:41:00Z",
+    ];
+    assert_eq!(in_folder(&st, &srv, &scan, &argv).code, 0);
+    assert_eq!(sent_files(&srv), ["IR105.png"]);
+}
