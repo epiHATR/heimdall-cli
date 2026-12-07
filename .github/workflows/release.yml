@@ -85,9 +85,9 @@ jobs:
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, zig: true, runs: true }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, zig: true }
           - { target: armv7-unknown-linux-musleabihf, os: ubuntu-latest, zig: true }
-          # Apple silicon on macos-14: macos-latest jobs were left without a runner (v0.2.5).
-          - { target: aarch64-apple-darwin, os: macos-14, runs: true }
-          - { target: x86_64-apple-darwin, os: macos-latest }
+          # Both Macs in one job (Intel cross-compiled): macOS arm64 runners are scarce, and a second job
+          # waiting for one held up the v0.2.5 release.
+          - { target: aarch64-apple-darwin, also: x86_64-apple-darwin, os: macos-latest, runs: true }
           - { target: x86_64-pc-windows-msvc, os: windows-latest, runs: true }
     env:
       TARGET: ${{ matrix.target }}
@@ -98,7 +98,7 @@ jobs:
           ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.also && format('{0},{1}', matrix.target, matrix.also) || matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
@@ -149,6 +149,21 @@ jobs:
             cp "target/$TARGET/release/heimdall" "dist/$name/"
             tar -czf "dist/$name.tar.gz" -C dist "$name"
           fi
+          rm -r "dist/$name"
+          ls -l dist
+
+      - name: Build and package the second target
+        if: matrix.also
+        shell: bash
+        env:
+          ALSO: ${{ matrix.also }}
+        run: |
+          cargo build --release --locked --target "$ALSO"
+          file "target/$ALSO/release/heimdall"
+          name="heimdall-$VERSION-$ALSO"
+          mkdir -p "dist/$name"
+          cp README.md "target/$ALSO/release/heimdall" "dist/$name/"
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
           rm -r "dist/$name"
           ls -l dist
 
