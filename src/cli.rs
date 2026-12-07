@@ -105,7 +105,7 @@ pub struct Common {
         help_heading = "Connection"
     )]
     pub api_key: Option<String>,
-    /// Heimdall server (default: $HEIMDALL_API_URL, the saved config, or http://localhost:8000)
+    /// Heimdall server (default: $HEIMDALL_API_URL, the saved config, or https://api.geostationary.dev)
     #[arg(long, value_name = "URL", help_heading = "Connection")]
     pub api_url: Option<String>,
     /// print machine-readable JSON

@@ -1025,3 +1025,18 @@ fn logout_tells_of_a_key_left_in_the_environment() {
         r.stdout
     );
 }
+
+#[test]
+fn the_public_server_is_the_default() {
+    let (srv, st) = (FakeServer::start(202, None), Station::new());
+    let mut cmd = st.command(Some(&srv), &["configure"]);
+    cmd.env_remove("HEIMDALL_API_URL");
+    let r = Station::run_cmd(cmd);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stdout
+            .contains("Server:   https://api.geostationary.dev (default)"),
+        "{}",
+        r.stdout
+    );
+}

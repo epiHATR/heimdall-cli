@@ -20,7 +20,8 @@ use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
 
-pub const DEFAULT_API_URL: &str = "http://localhost:8000";
+/// The public Heimdall server. A self-hosted one is set with `heimdall configure --api-url`.
+pub const DEFAULT_API_URL: &str = "https://api.geostationary.dev";
 
 pub type Config = Map<String, Value>;
 

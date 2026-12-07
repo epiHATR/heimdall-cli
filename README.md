@@ -11,7 +11,7 @@ Command-line tools for Heimdall contributors. Upload the geostationary images yo
 Each [release](../../releases) has a ready-made program for Linux (x86-64, and ARM for Raspberry Pi: `aarch64` for a 64-bit OS, `armv7` for 32-bit), macOS (Apple silicon and Intel) and Windows, with a `SHA256SUMS` file. The release notes list which file is for which machine. For example, on a Raspberry Pi with a 64-bit OS:
 
 ```sh
-V=0.2.1
+V=0.2.2
 gh release download v$V -R epiHATR/heimdall-cli -p "heimdall-$V-aarch64-unknown-linux-musl.tar.gz" -p SHA256SUMS
 shasum -a 256 -c SHA256SUMS --ignore-missing
 tar -xzf heimdall-$V-aarch64-unknown-linux-musl.tar.gz
@@ -39,12 +39,14 @@ For a Raspberry Pi or another machine, build on that machine, or cross-compile w
 ## Set up once
 
 1. On the Heimdall website, register, confirm your email, and create an API key on your account page.
-2. Save the key (and the server, if it isn't `http://localhost:8000`):
+2. Save the key:
 
    ```sh
-   heimdall configure --api-key hmd_xxxxxxxx_xxxxxxxxxxxx --api-url https://heimdall.example.org
+   heimdall configure --api-key hmd_xxxxxxxx_xxxxxxxxxxxx
    heimdall whoami      # checks the key works
    ```
+
+   The public server, `https://api.geostationary.dev`, is the default. For another Heimdall server (your own, or one on your network), save its address too: `heimdall configure --api-url http://192.168.1.10`.
 
    The key is stored in `~/.heimdall/config.json`, readable only by you. You can also pass `--api-key` on each command, or set `HEIMDALL_API_KEY` (and `HEIMDALL_API_URL`).
 
@@ -198,7 +200,7 @@ heimdall upload --satdump "$SCAN_DIR" --wait --json
 
 ## Limits
 
-- Up to 24 files per capture and 256 MB per file.
+- Up to 24 files per capture and 256 MB per file. Through the public server, one upload (all its files together) can be at most 100 MB, because it passes through Cloudflare.
 - The free tier allows 60 uploads an hour and 2 GB a day. When you reach a limit, the CLI says when to try again.
 
 ## Development
