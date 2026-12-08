@@ -37,7 +37,7 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       prerelease: ${{ steps.v.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
       - id: v
@@ -62,7 +62,7 @@ jobs:
     needs: version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
@@ -93,7 +93,7 @@ jobs:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
@@ -102,10 +102,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+      # Zig from its PyPI wheel (the official build): mlugg/setup-zig still targets Node 20, and its home moved
+      # to Codeberg.
       - if: matrix.zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.16.0
+        name: Install Zig
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --quiet --disable-pip-version-check ziglang==0.16.0
+          "$RUNNER_TEMP/zig/bin/python" -c 'import os, ziglang; print(os.path.dirname(ziglang.__file__))' >> "$GITHUB_PATH"
       - if: matrix.zig
         uses: taiki-e/install-action@v2
         with:
@@ -167,7 +171,7 @@ jobs:
           rm -r "dist/$name"
           ls -l dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: build-${{ matrix.target }}
           path: dist/*
@@ -183,7 +187,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: build-*
           merge-multiple: true
@@ -221,7 +225,7 @@ jobs:
           macOS may refuse to open a downloaded program the first time; allow it with
           \`xattr -d com.apple.quarantine heimdall\`. Then: \`heimdall configure --api-key …\` (see the README).
           EOF
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.TAG }}
           name: heimdall-cli ${{ env.VERSION }}
