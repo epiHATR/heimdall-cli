@@ -1,6 +1,6 @@
 [package]
 name = "heimdall-cli"
-version = "0.3.8"
+version = "0.3.9"
 description = "Command-line tools for Heimdall contributors: upload geostationary captures from your ground station"
 edition = "2024"
 rust-version = "1.85"
